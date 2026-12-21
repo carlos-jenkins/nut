@@ -493,6 +493,7 @@ PID_UPSSCHED=""
 PID_DUMMYUPS=""
 PID_DUMMYUPS1=""
 PID_DUMMYUPS2=""
+PID_DUMMYUPS_FLAGS=""
 PIDS_DUMMYUPS_SWARM=""
 PIDS_UPSLOG_SWARM=""
 
@@ -826,10 +827,10 @@ stop_daemons() {
         PID_UPSSCHED_NOW="`head -1 \"$NUT_PIDPATH/upssched.pid\"`"
     fi
 
-    if [ -n "$PID_UPSD$PID_UPSMON$PID_DUMMYUPS$PID_DUMMYUPS1$PID_DUMMYUPS2$PIDS_DUMMYUPS_SWARM$PIDS_UPSLOG_SWARM$PID_UPSSCHED$PID_UPSSCHED_NOW" ] ; then
+    if [ -n "$PID_UPSD$PID_UPSMON$PID_DUMMYUPS$PID_DUMMYUPS1$PID_DUMMYUPS2$PID_DUMMYUPS_FLAGS$PIDS_DUMMYUPS_SWARM$PIDS_UPSLOG_SWARM$PID_UPSSCHED$PID_UPSSCHED_NOW" ] ; then
         log_info "Stopping test daemons"
-        kill -15 $PID_UPSD $PID_UPSMON $PID_DUMMYUPS $PID_DUMMYUPS1 $PID_DUMMYUPS2 $PIDS_DUMMYUPS_SWARM $PIDS_UPSLOG_SWARM $PID_UPSSCHED $PID_UPSSCHED_NOW 2>/dev/null || return 0
-        wait $PID_UPSD $PID_UPSMON $PID_DUMMYUPS $PID_DUMMYUPS1 $PID_DUMMYUPS2 $PIDS_DUMMYUPS_SWARM $PIDS_UPSLOG_SWARM $PID_UPSSCHED $PID_UPSSCHED_NOW || true
+        kill -15 $PID_UPSD $PID_UPSMON $PID_DUMMYUPS $PID_DUMMYUPS1 $PID_DUMMYUPS2 $PID_DUMMYUPS_FLAGS $PIDS_DUMMYUPS_SWARM $PIDS_UPSLOG_SWARM $PID_UPSSCHED $PID_UPSSCHED_NOW 2>/dev/null || return 0
+        wait $PID_UPSD $PID_UPSMON $PID_DUMMYUPS $PID_DUMMYUPS1 $PID_DUMMYUPS2 $PID_DUMMYUPS_FLAGS $PIDS_DUMMYUPS_SWARM $PIDS_UPSLOG_SWARM $PID_UPSSCHED $PID_UPSSCHED_NOW || true
     fi
 
     PID_UPSD=""
@@ -838,6 +839,7 @@ stop_daemons() {
     PID_DUMMYUPS=""
     PID_DUMMYUPS1=""
     PID_DUMMYUPS2=""
+    PID_DUMMYUPS_FLAGS=""
     PIDS_DUMMYUPS_SWARM=""
     PIDS_UPSLOG_SWARM=""
 
@@ -3976,6 +3978,60 @@ testcase_sandbox_driver_reload() {
         RELOAD_ERRORS="${RELOAD_ERRORS} driver.parameter.mode-changed:'${MODE_BEFORE}'=>'${CMDOUT}'"
     fi
 
+    # Same for the flags which are handled by common driver code (main.c)
+    for RELOAD_FLAG in nolock ignorelb allow_killpower ; do
+        FLAG_BEFORE="`execcmd upsc \"dummy@localhost:$NUT_PORT\" \"driver.flag.${RELOAD_FLAG}\" 2>/dev/null`" || FLAG_BEFORE=""
+
+        sed -e 's,^\( *\)#mode = dummy-loop$,\1'"${RELOAD_FLAG}"',' \
+            < "$UPSCONF_ORIG" > "$NUT_CONFPATH/ups.conf" \
+        || die "[testcase_sandbox_driver_reload] Failed to edit ups.conf"
+
+        runcmd dummy-ups -a dummy -c reload-or-error || true
+        if [ "$CMDRES" = 0 ] ; then
+            RELOAD_ERRORS="${RELOAD_ERRORS} added-flag-reload-succeeded:${RELOAD_FLAG}"
+        fi
+
+        FLAG_AFTER="`execcmd upsc \"dummy@localhost:$NUT_PORT\" \"driver.flag.${RELOAD_FLAG}\" 2>/dev/null`" || FLAG_AFTER=""
+        if [ x"$FLAG_AFTER" != x"$FLAG_BEFORE" ] ; then
+            RELOAD_ERRORS="${RELOAD_ERRORS} driver.flag.${RELOAD_FLAG}-changed:'${FLAG_BEFORE}'=>'${FLAG_AFTER}'"
+        fi
+    done
+
+    # A driver started with these flags has nothing to complain about when
+    # its config did not change. Use a separate short-lived instance (not
+    # known to upsd) to not disturb the drivers used by other test cases.
+    cat "$UPSCONF_ORIG" - > "$NUT_CONFPATH/ups.conf" << EOF
+[dummy-flags]
+    driver = dummy-ups
+    port = dummy-flags.dev
+    nolock
+    ignorelb
+    allow_killpower
+EOF
+    [ $? = 0 ] || die "[testcase_sandbox_driver_reload] Failed to edit ups.conf"
+    cat > "$NUT_CONFPATH/dummy-flags.dev" << EOF
+ups.status: OL
+battery.charge: 100
+battery.charge.low: 20
+EOF
+    [ $? = 0 ] || die "[testcase_sandbox_driver_reload] Failed to create dummy-flags.dev"
+
+    execcmd dummy-ups -a dummy-flags ${ARG_USER} ${ARG_FG} &
+    PID_DUMMYUPS_FLAGS="$!"
+    # Give it some time to start on busy systems
+    for N in 1 2 3 4 5 6 7 8 9 10 ; do
+        sleep 1
+        runcmd dummy-ups -a dummy-flags -c reload-or-error && break
+        isPidAlive "$PID_DUMMYUPS_FLAGS" || break
+    done
+    if [ "$CMDRES" != 0 ] ; then
+        RELOAD_ERRORS="${RELOAD_ERRORS} unchanged-flags-reload-failed:$CMDRES"
+    fi
+    kill -15 "$PID_DUMMYUPS_FLAGS" 2>/dev/null || true
+    wait "$PID_DUMMYUPS_FLAGS" || true
+    PID_DUMMYUPS_FLAGS=""
+    rm -f "$NUT_CONFPATH/dummy-flags.dev"
+
     mv -f "$UPSCONF_ORIG" "$NUT_CONFPATH/ups.conf" \
     || die "[testcase_sandbox_driver_reload] Failed to restore ups.conf"
     runcmd dummy-ups -a dummy -c reload-or-error || true
@@ -3989,7 +4045,7 @@ testcase_sandbox_driver_reload() {
         FAILED_FUNCS="$FAILED_FUNCS testcase_sandbox_driver_reload"
     else
         PASSED="`expr $PASSED + 1`"
-        log_info "[testcase_sandbox_driver_reload] PASSED: a setting added to the config requires a driver restart, and '${MODE_BEFORE}' remains in effect"
+        log_info "[testcase_sandbox_driver_reload] PASSED: settings and flags added to the config require a driver restart, '${MODE_BEFORE}' remains in effect, and unchanged ones do not"
     fi
 }
 
