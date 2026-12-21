@@ -738,7 +738,7 @@ finish:
  * entries, but for less streamlined stuff defined right here in main.c.
  * See if value (probably saved in dstate) can be (re-)loaded now: either
  * it is reloadable by parameter definition, or no value has been saved
- * into it yet (<oldval> is NULL).
+ * into it yet (<oldval> is NULL) and this is not a live reload.
  * Returns "-1" if nothing needs to be done and that is not a failure
  * (e.g. value not modified so we do not care if we may change it or not).
  */
@@ -750,8 +750,39 @@ int testval_reloadable(const char *var, const char *oldval, const char *newval, 
 		__func__, NUT_STRARG(var), NUT_STRARG(oldval), NUT_STRARG(newval),
 		reloadable, reload_flag);
 
-	/* Nothing saved yet? Okay to store new value! */
+	/* Nothing saved yet? Okay to store new value, unless this is a live
+	 * reload and the setting only has effect during driver start-up:
+	 * then it is a change like any other (see testvar_reloadable() too).
+	 */
 	if (!oldval) {
+		if (reload_flag && !reloadable) {
+			upsdebugx(0,
+				"%s: setting '%s' was added%s%s%s "
+				"(driver restart is needed to apply)",
+				__func__, var,
+				newval ? " with value '" : "",
+				newval ? newval : "",
+				newval ? "'" : "");
+
+			if (reload_flag == 2)
+				fatalx(
+#ifndef WIN32
+					(128 + SIGCMD_RELOAD_OR_EXIT)
+#else	/* WIN32 */
+					EXIT_SUCCESS
+#endif	/* WIN32 */
+					, "NUT driver reload-or-exit: setting %s was added and requires a driver restart", var);
+
+			/* handle reload-or-error reports */
+			if (reload_requires_restart < 1)
+				reload_requires_restart = 1;
+			else
+				reload_requires_restart++;
+
+			verdict = 0;
+			goto finish;
+		}
+
 		verdict = 1;
 		goto finish;
 	}
@@ -834,7 +865,7 @@ finish:
  * entries, but for less streamlined stuff defined right here in main.c.
  * See if <var> (by <infoname> saved in dstate) can be (re-)loaded now:
  * either it is reloadable by parameter definition, or no value has been
- * saved into it yet (<oldval> is NULL).
+ * saved into it yet (<oldval> is NULL) and this is not a live reload.
  * Returns "-1" if nothing needs to be done and that is not a failure
  * (e.g. value not modified so we do not care if we may change it or not).
  */
@@ -1295,39 +1326,44 @@ static int main_arg(char *var, char *val)
 		var ? var : "<null>", /* null should not happen... but... */
 		val ? val : "<null>");
 
-	/* !reload_flag simply forbids changing this flag on the fly, as
-	 * it would have no effect anyway without a (serial) reconnection
+	/* These flags are only applied during driver start-up. If one was
+	 * added to the config before a live reload, the checks below report
+	 * that a driver restart is needed to apply it.
+	 * FIXME: figure out that a flag line was commented away or deleted --
+	 * there is no setting value to flip in configs here.
 	 */
 	if (!strcmp(var, "nolock")) {
-		if (reload_flag) {
-			upsdebugx(6, "%s: SKIP: flag var='%s' can not be reloaded", __func__, var);
-		} else {
+		if (testinfo_reloadable(var, "driver.flag.nolock", "enabled", 0) > 0) {
 			do_lock_port = 0;
 			dstate_setinfo("driver.flag.nolock", "enabled");
 		}
 		return 1;	/* handled */
 	}
 
-	/* FIXME: this one we could potentially reload, but need to figure
-	 * out that the flag line was commented away or deleted -- there is
-	 * no setting value to flip in configs here
-	 */
 	if (!strcmp(var, "ignorelb")) {
-		if (reload_flag) {
-			upsdebugx(6, "%s: SKIP: flag var='%s' currently can not be reloaded", __func__, var);
-		} else {
+		if (testinfo_reloadable(var, "driver.flag.ignorelb", "enabled", 0) > 0) {
 			dstate_setinfo("driver.flag.ignorelb", "enabled");
 		}
 		return 1;	/* handled */
 	}
 
 	if (!strcmp(var, "allow_killpower")) {
-		if (reload_flag) {
-			upsdebugx(6, "%s: SKIP: flag var='%s' currently can not be reloaded "
-				"(but may be changed by protocol SETVAR)", __func__, var);
-		} else {
+		/* This one may also be changed by protocol SETVAR, so the
+		 * current value does not tell if the flag was configured:
+		 * remember that, to neither complain about an unmodified
+		 * config, nor revert what was set during run-time.
+		 */
+		static int	configured = 0;
+		const char	*curval = dstate_getinfo("driver.flag.allow_killpower");
+
+		if (testval_reloadable(var,
+			(configured || (curval && !strcmp(curval, "1"))) ? "1" : NULL,
+			"1", 0) > 0
+		) {
 			dstate_setinfo("driver.flag.allow_killpower", "1");
 		}
+		if (!reload_flag)
+			configured = 1;
 		return 1;	/* handled */
 	}
 
